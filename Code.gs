@@ -14,6 +14,13 @@ const CONFIG = {
 // 1. ПАРСИНГ ПОЧТЫ (ЗАПУСКАЕТСЯ ПО ТРИГГЕРУ)
 // ==========================================
 function checkEmails() {
+  // Создаем или получаем ярлык для обработанных писем
+  const labelName = 'BotProcessed';
+  let processedLabel = GmailApp.getUserLabelByName(labelName);
+  if (!processedLabel) {
+    processedLabel = GmailApp.createLabel(labelName);
+  }
+
   // Ищем непрочитанные письма с нужными темами
   const query = 'is:unread subject:("счет" OR "коммерческое предложение")';
   const threads = GmailApp.search(query, 0, 10); // Берем до 10 писем за раз
@@ -30,6 +37,27 @@ function checkEmails() {
     const clientEmail = lastMessage.getFrom();
     const emailBody = lastMessage.getPlainBody();
     const threadId = thread.getId();
+
+    // Проверяем, есть ли на цепочке ярлык BotProcessed
+    const labels = thread.getLabels();
+    const hasProcessedLabel = labels.some(label => label.getName() === labelName);
+
+    if (hasProcessedLabel) {
+      // Это ответ в уже существующей цепочке
+      // Формируем текст для Telegram с скрытым ID цепочки (чтобы можно было ответить из Telegram)
+      const maxLen = 3000;
+      const truncatedBody = emailBody.length > maxLen ? emailBody.substring(0, maxLen) + '...' : emailBody;
+
+      let tgText = `💬 <b>Новое сообщение по старой заявке:</b>\n`;
+      tgText += `📧 От: ${clientEmail}\n\n`;
+      tgText += `<i>"${truncatedBody}"</i>\n\n`;
+      tgText += `<i>(Ответьте на это сообщение, чтобы отправить ответ клиенту на почту)</i>`;
+      tgText += `\n<pre><code class="language-threadId">ThreadID: ${threadId}</code></pre>`; // ID для обратной связи, скрытый в коде
+
+      sendTelegramMessage(tgText);
+      thread.markRead();
+      continue; // Пропускаем парсинг через Gemini
+    }
 
     try {
       // 1. Отправляем текст в Gemini
@@ -65,8 +93,9 @@ function checkEmails() {
         'PENDING'
       ]);
 
-      // 5. Помечаем письмо прочитанным
+      // 5. Помечаем письмо прочитанным и добавляем ярлык
       thread.markRead();
+      thread.addLabel(processedLabel);
 
     } catch (e) {
       console.error(`Ошибка обработки письма от ${clientEmail}: ${e.message}`);
@@ -164,9 +193,22 @@ function doPost(e) {
     // Проверяем, что это ответ на сообщение (Reply)
     if (update.message && update.message.text && update.message.reply_to_message) {
       const text = update.message.text;
-      const replyToMsgId = update.message.reply_to_message.message_id;
+      const replyToMessage = update.message.reply_to_message;
+      const replyToMsgId = replyToMessage.message_id;
+      const originalText = replyToMessage.text || "";
+      const originalEntities = replyToMessage.entities || [];
 
-      processAdminReply(replyToMsgId, text);
+      // Проверяем, является ли это ответом на сообщение клиента из цепочки
+      // Ищем маркер ThreadID в оригинальном сообщении (который мы спрятали в code блоке)
+      const threadIdMatch = originalText.match(/ThreadID:\s*([A-Za-z0-9_-]+)/i);
+
+      if (threadIdMatch) {
+        // Это ответ на сообщение клиента
+        processClientReply(threadIdMatch[1], text);
+      } else {
+        // Это ответ на генерацию КП (ввод цен)
+        processAdminReply(replyToMsgId, text);
+      }
     }
   } catch (err) {
     console.error("Ошибка Webhook:", err);
@@ -174,6 +216,22 @@ function doPost(e) {
 
   // Telegram всегда ждет 200 OK
   return ContentService.createTextOutput("OK");
+}
+
+function processClientReply(threadId, replyText) {
+  try {
+    const thread = GmailApp.getThreadById(threadId);
+    if (!thread) {
+      sendTelegramMessage("❌ Ошибка: Цепочка писем не найдена.");
+      return;
+    }
+
+    // Отправляем ответ клиенту
+    thread.reply(replyText);
+    sendTelegramMessage("✅ Ответ успешно отправлен клиенту на почту!");
+  } catch (e) {
+    sendTelegramMessage(`❌ Ошибка при отправке ответа: ${e.message}`);
+  }
 }
 
 function processAdminReply(replyToMsgId, text) {
